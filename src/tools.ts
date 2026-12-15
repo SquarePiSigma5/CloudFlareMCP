@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { buildBundleForm, prepareWorkerBundle, uploadWorkerAssets } from "./worker-bundle.js";
 import {
   CloudflareApiError,
   DnsRecord,
@@ -164,7 +165,7 @@ const WORKER_SECRET_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,63}$/;
 /** Server env-var name to read: standard POSIX-style identifier. */
 const ENV_VAR_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]{0,127}$/;
 /** Module/body part filename (may carry an extension, e.g. worker.mjs). */
-const MODULE_NAME_RE = /^[A-Za-z0-9_.-]{1,128}$/;
+const MODULE_NAME_RE = /^[A-Za-z0-9_@.~+\/-]{1,512}$/;
 
 const scriptNameParam = z
   .string()
@@ -896,13 +897,17 @@ Safety: confirm=true is set by the model in its own tool call — it is NOT a ve
     "cloudflare_deploy_worker",
     {
       title: "Deploy Cloudflare Worker",
-      description: `Upload and deploy a Cloudflare Worker script (multipart upload). This runs the given JavaScript inside the Cloudflare account, so it is disabled unless the operator opts in.
+      description: `Upload and deploy a Cloudflare Worker with multiple modules and static assets (multipart upload). This runs the given JavaScript inside the Cloudflare account, so it is disabled unless the operator opts in.
 
 Separation of duties: a script listed in CLOUDFLARE_WORKER_SECRET_SCRIPT_ALLOWLIST (i.e. one that may RECEIVE an env-sourced secret via cloudflare_set_worker_secret_from_env) is REFUSED by this tool — the same code can never be both model-authored here AND handed an allowlisted secret. Deploy secret-bearing Workers out-of-band (Cloudflare dashboard or wrangler), then set their secrets with cloudflare_set_worker_secret_from_env. Do NOT embed secrets (API keys, tokens) in the deployed code — anyone who can read the Worker can read them.
 
 Args:
   - script_name (string): the Worker script name.
-  - script (string): the Worker source code. (Passing code through the model is fine — it is not a secret.)
+  - script (optional string): entrypoint source. Omit when modules includes main_module.
+  - modules (optional array): {name, content_type, content_base64} for all Worker modules, including nested paths and binary files.
+  - assets (optional object): {files: [{path, content_type, content_base64}], config?}. Supply the complete asset set, including unchanged paths. Upload JWTs stay server-side.
+  - keep_assets (boolean, default true): retain existing assets when no new assets are supplied. False explicitly removes them.
+  - Limits: 256 modules, 1000 assets, 20 MiB combined decoded file bytes. No server filesystem paths are accepted.
   - main_module (string, default "worker.js"): entrypoint module filename (esm) / script part name.
   - module_type ("esm" | "service_worker", default "esm"): module format.
   - compatibility_date (optional string, e.g. "2024-11-01").
@@ -914,12 +919,29 @@ Args:
 Operator opt-in: CLOUDFLARE_WORKERS_DEPLOY_ENABLE=true must be set (default: disabled). Safety: confirm=true is set by the model in its own tool call — it is NOT a verified human approval; the env-var opt-in is the real gate. Treat enabling it as granting the ability to run arbitrary code within the token's Cloudflare scope, so keep the token narrow.`,
       inputSchema: {
         script_name: scriptNameParam,
-        script: z.string().min(1).max(5_000_000).describe("The Worker source code."),
+        script: z.string().min(1).max(5_000_000).optional().describe("Worker entrypoint source. Omit when modules contains the entrypoint."),
+        modules: z.array(z.object({
+          name: z.string().max(512),
+          content_type: z.enum(["application/javascript+module", "application/javascript", "application/wasm", "text/plain", "application/octet-stream"]),
+          content_base64: z.string().max(28_000_000),
+        }).strict()).max(256).optional().describe("Additional Worker files, or the complete bundle including main_module. Relative names may contain subdirectories. Binary contents use base64."),
+        assets: z.object({
+          files: z.array(z.object({
+            path: z.string().max(1024), content_type: z.string().max(128),
+            content_base64: z.string().max(28_000_000),
+          }).strict()).min(1).max(1000),
+          config: z.object({
+            html_handling: z.enum(["auto-trailing-slash", "force-trailing-slash", "drop-trailing-slash", "none"]).optional(),
+            not_found_handling: z.enum(["none", "404-page", "single-page-application"]).optional(),
+            run_worker_first: z.union([z.boolean(), z.array(z.string().max(1024)).max(100)]).optional(),
+          }).strict().optional(),
+        }).strict().optional().describe("Complete static asset set, including unchanged paths. Upload and completion JWTs stay server-side. Combined modules/assets limit: 20 MiB decoded."),
+        keep_assets: z.boolean().default(true).describe("Preserve existing assets when no new assets are supplied. False explicitly removes them. Ignored when assets are supplied."),
         main_module: z
           .string()
           .regex(MODULE_NAME_RE, "main_module must be a valid module filename (letters, digits, '.', '_', '-').")
           .default("worker.js")
-          .describe("Entrypoint module filename (esm) / script part name. Default 'worker.js'."),
+          .describe("Entrypoint module path (esm) / script part name. Default 'worker.js'."),
         module_type: z.enum(["esm", "service_worker"]).default("esm").describe("Module format. Default 'esm'."),
         compatibility_date: z
           .string()
@@ -937,7 +959,7 @@ Operator opt-in: CLOUDFLARE_WORKERS_DEPLOY_ENABLE=true must be set (default: dis
       },
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
     },
-    async ({ script_name, script, main_module, module_type, compatibility_date, compatibility_flags, bindings, account_id, confirm }): Promise<ToolResult> => {
+    async ({ script_name, script, modules, assets, keep_assets, main_module, module_type, compatibility_date, compatibility_flags, bindings, account_id, confirm }): Promise<ToolResult> => {
       try {
         // 1. Operator opt-in (two-factor with confirm, mirroring the passthrough's 'full' mode).
         if (!isWorkersDeployEnabled(process.env.CLOUDFLARE_WORKERS_DEPLOY_ENABLE)) {
@@ -978,15 +1000,18 @@ Operator opt-in: CLOUDFLARE_WORKERS_DEPLOY_ENABLE=true must be set (default: dis
           compatibilityFlags: compatibility_flags,
           bindings,
         });
-        const form = new FormData();
-        for (const part of plan.parts) {
-          const value = part.role === "metadata" ? JSON.stringify(plan.metadata) : script;
-          const blob = new Blob([value], { type: part.contentType });
-          if (part.filename !== undefined) form.append(part.field, blob, part.filename);
-          else form.append(part.field, blob);
-        }
-
+        // Validate the entire payload before any remote mutation. No server filesystem paths or
+        // credentials are accepted; every uploaded byte is explicitly supplied by the caller.
+        const bundle = prepareWorkerBundle({ mainModule: main_module, moduleType: module_type,
+          script, modules, assets: assets?.files });
         const accountId = await resolveAccountId(account_id);
+        if (assets) {
+          const jwt = await uploadWorkerAssets(accountId, script_name, bundle);
+          plan.metadata.assets = { jwt, ...(assets.config ? { config: assets.config } : {}) };
+        } else {
+          plan.metadata.keep_assets = keep_assets;
+        }
+        const form = buildBundleForm(plan.metadata, bundle);
         const { result } = await cfRequestForm<{ id?: string; etag?: string; created_on?: string; modified_on?: string; startup_time_ms?: number }>(
           "PUT",
           `/accounts/${accountId}/workers/scripts/${script_name}`,
@@ -997,6 +1022,8 @@ Operator opt-in: CLOUDFLARE_WORKERS_DEPLOY_ENABLE=true must be set (default: dis
           script_name,
           module_type,
           main_module,
+          module_count: bundle.parts.size,
+          asset_count: Object.keys(bundle.manifest).length,
           ...(result?.id ? { id: result.id } : {}),
           ...(result?.etag ? { etag: result.etag } : {}),
           ...(result?.created_on ? { created_on: result.created_on } : {}),

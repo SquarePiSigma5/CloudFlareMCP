@@ -35,7 +35,7 @@ import { selectSecretStore, ensureDataDir, type SecretStore } from "./gateway/st
 import { startAdminServer, resolveAdminPassword, extractBearer, DEFAULT_ADMIN_PORT } from "./gateway/admin.js";
 
 const SERVER_NAME = "cloudflare-dns-mcp-server";
-const SERVER_VERSION = "1.0.0";
+const SERVER_VERSION = "1.1.0";
 const INSTRUCTIONS =
   "Tools for managing DNS records on the connected Cloudflare account. " +
   "Zones can be referenced by domain name or zone ID. Record edits require the record's ID — " +
@@ -162,7 +162,7 @@ async function runHttp(): Promise<void> {
   // Stateless: fresh server + transport per request (no sessions, plain JSON responses).
   // Body parsing is attached here (not globally) so the /mcp auth+origin middleware above
   // runs FIRST — a malformed JSON POST from an unauthenticated client is rejected before parsing.
-  app.post("/mcp", express.json({ limit: "1mb" }), async (req, res) => {
+  app.post("/mcp", express.json({ limit: "32mb" }), async (req, res) => {
     try {
       // The stateless per-request MCP dance. In gateway mode this runs INSIDE runWithToken so that
       // apiToken() (cloudflare.ts) picks up the authenticated agent's own Cloudflare token from the
