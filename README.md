@@ -18,7 +18,7 @@ Connect over **stdio** (for clients that launch a local subprocess) or over **st
 | `cloudflare_export_zone` | Export the zone as a BIND file — take a backup before bulk changes |
 | `cloudflare_api_request` | Guarded raw passthrough to any Cloudflare v4 endpoint the token can reach (reads on by default — see [Beyond DNS](#beyond-dns-raw-api-passthrough)) |
 | `cloudflare_set_worker_secret_from_env` | Set a Worker secret from the **server's own env** — value never passes through the model (opt-in; see [Workers](#workers-secrets-and-deploys)) |
-| `cloudflare_deploy_worker` | Upload/deploy a Worker script via multipart (opt-in, off by default; see [Workers](#workers-secrets-and-deploys)) |
+| `cloudflare_deploy_worker` | Upload/deploy a Worker bundle and static assets via multipart (opt-in, off by default; see [Workers](#workers-secrets-and-deploys)) |
 
 ## Setup
 
@@ -187,6 +187,54 @@ It is gated by **two** allowlists, both empty by default (⇒ the tool refuses e
 A **hard denylist** — `CLOUDFLARE_API_TOKEN`, `MCP_AUTH_TOKEN`, `ALLOW_UNAUTHENTICATED`, `GATEWAY_MASTER_PASSPHRASE`, `ADMIN_PASSWORD` — can **never** be exposed as a secret, even if one is mistakenly added to the env allowlist (a name on both lists is denied). The last two are gateway mode's process-wide trust secrets (the master passphrase decrypts every tenant's stored token; `ADMIN_PASSWORD` is full admin-panel access) and are denied unconditionally. If the named env var is unset or empty, the tool errors without ever printing a value (there is none).
 
 ### `cloudflare_deploy_worker`
+
+Version 1.1 adds multi-module bundles and static assets to the existing tool. Old single-script
+calls still work. The entrypoint can be supplied as `script`, or included in `modules`:
+
+```json
+{
+  "script_name": "my-worker",
+  "main_module": "index.js",
+  "modules": [
+    {"name": "index.js", "content_type": "application/javascript+module", "content_base64": "..."},
+    {"name": "ssr/chunk.js", "content_type": "application/javascript+module", "content_base64": "..."}
+  ],
+  "assets": {
+    "files": [{"path": "/logo.png", "content_type": "image/png", "content_base64": "..."}],
+    "config": {"html_handling": "none"}
+  },
+  "confirm": true
+}
+```
+
+Supply **every required asset path**, including unchanged assets, when replacing the asset set.
+The server creates the manifest, uploads only the missing buckets, and attaches the completion JWT
+to the Worker upload. Session/completion JWTs stay in server memory. If no assets are provided,
+existing assets are retained by default (`keep_assets: true`); explicitly use `false` to remove them.
+Nested relative module names and binary files are supported. Duplicate names, traversal, invalid
+base64 and payloads over 20 MiB decoded are rejected before remote writes. Limits: 256 modules,
+1000 assets, 32 MiB authenticated HTTP request body. The transport authenticates before parsing.
+The existing deploy opt-in, per-call confirmation and secret-script exclusion remain unchanged.
+The tool uploads the Worker only; it does not edit routes, custom domains, DNS or the audience.
+
+A checked Wrangler build can be converted to tool input without loading credentials:
+
+```bash
+node scripts/build-worker-payload.mjs /path/to/dist/server /path/to/dist/client my-worker ACCOUNT_ID /tmp/worker-input.json
+```
+
+For the existing macOS background service, after pulling the updated source:
+
+```bash
+npm ci
+npm run build
+npm test
+launchctl kickstart -k "gui/$(id -u)/com.squarepi.mcp.cloudflare-server"
+```
+
+Keep the existing service runner, Keychain credentials and tunnel settings. Refresh the connector's
+tool list after the server restarts. This update does not enable deployment if it was disabled.
+
 
 Uploads/deploys a Worker script via `multipart/form-data` (metadata part + script module part). Deploying a Worker runs arbitrary JavaScript with outbound network egress inside the Cloudflare account, so it is disabled unless the operator sets `CLOUDFLARE_WORKERS_DEPLOY_ENABLE=true` (the exact string; a typo or wrong case never enables it) **and** each call sends `confirm=true`. Do **not** embed secrets in the deployed code — anyone who can read the Worker can read them.
 

@@ -299,6 +299,21 @@ export async function cfRequestForm<T>(method: string, path: string, form: FormD
   return parseJsonEnvelope<T>(res);
 }
 
+/** Static asset bytes require the scoped session JWT, never the account API token. */
+export async function cfRequestAssetsForm<T>(accountId: string, jwt: string, form: FormData): Promise<CfEnvelope<T>> {
+  if (!/^[0-9a-fA-F]{32}$/.test(accountId)) throw new CloudflareApiError("Invalid assets account ID.");
+  let res: Response;
+  try {
+    res = await fetch(validateApiPath(`/accounts/${accountId}/workers/assets/upload?base64=true`), {
+      method: "POST", headers: { Authorization: `Bearer ${jwt}` }, body: form,
+      redirect: "error", signal: AbortSignal.timeout(90_000),
+    });
+  } catch {
+    throw new CloudflareApiError("Network error uploading Worker assets to Cloudflare; Worker was not deployed.");
+  }
+  return parseJsonEnvelope<T>(res);
+}
+
 /** Plain-text request (used for the BIND zone-file export endpoint). */
 export async function cfRequestText(method: string, path: string): Promise<string> {
   const res = await doFetch(method, path, {});
